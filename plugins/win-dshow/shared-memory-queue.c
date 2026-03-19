@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <sddl.h>
 #include "shared-memory-queue.h"
 #include "tiny-nv12-scale.h"
 
@@ -37,6 +38,52 @@ struct video_queue {
 
 #define ALIGN_SIZE(size, align) size = (((size) + (align - 1)) & (~(align - 1)))
 #define FRAME_HEADER_SIZE 32
+
+typedef HRESULT(WINAPI *PFN_DeriveCapabilitySidsFromName)(LPCWSTR, PSID **, DWORD *, PSID **, DWORD *);
+
+/* Returns the SDDL string form of a named capability SID (e.g. "webcam").
+ * Uses GetProcAddress to avoid a hard link dependency on userenv.dll.
+ * Caller must LocalFree() the returned string. Returns NULL on failure. */
+static LPWSTR get_named_capability_sid(const wchar_t *cap_name)
+{
+	bool loaded = false;
+	HMODULE hmod = GetModuleHandleW(L"userenv.dll");
+	if (!hmod) {
+		hmod = LoadLibraryW(L"userenv.dll");
+		loaded = true;
+	}
+	if (!hmod)
+		return NULL;
+
+	PFN_DeriveCapabilitySidsFromName pfn_capability_sid_from_name =
+		(PFN_DeriveCapabilitySidsFromName)GetProcAddress(hmod, "DeriveCapabilitySidsFromName");
+	if (!pfn_capability_sid_from_name) {
+		if (loaded)
+			FreeLibrary(hmod);
+		return NULL;
+	}
+
+	PSID *cap_group_sids = NULL, *cap_sids = NULL;
+	DWORD cap_group_count = 0, cap_count = 0;
+	LPWSTR sid_str = NULL;
+
+	HRESULT hr = pfn_capability_sid_from_name(cap_name, &cap_group_sids, &cap_group_count, &cap_sids, &cap_count);
+
+	if (SUCCEEDED(hr) && cap_count > 0)
+		ConvertSidToStringSidW(cap_sids[0], &sid_str);
+
+	for (DWORD i = 0; i < cap_group_count; i++)
+		LocalFree(cap_group_sids[i]);
+	LocalFree(cap_group_sids);
+	for (DWORD i = 0; i < cap_count; i++)
+		LocalFree(cap_sids[i]);
+	LocalFree(cap_sids);
+
+	if (loaded)
+		FreeLibrary(hmod);
+
+	return sid_str;
+}
 
 video_queue_t *video_queue_create(uint32_t cx, uint32_t cy, uint64_t interval)
 {
@@ -82,7 +129,45 @@ video_queue_t *video_queue_create(uint32_t cx, uint32_t cy, uint64_t interval)
 		return NULL;
 	}
 
-	vq.handle = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, size, VIDEO_NAME);
+	/* Build a security descriptor that grants read access to AppContainer
+	 * apps with the "webcam" capability so the DirectShow virtual camera
+	 * filter can open the mapping from inside an AppContainer
+	 * The DACL grants:
+	 *   GA (Generic All)  to CO (Creator Owner)
+	 *   GA                to SY (Local System)
+	 *   GRGX              to WD (Everyone / World)
+	 *   GRGX              to the webcam capability SID
+	 * Falls back to ALL_APP_PACKAGES (S-1-15-2-1) if the
+	 * capability SID cannot be derived.
+	 */
+	LPWSTR webcam_sid = get_named_capability_sid(L"webcam");
+
+	WCHAR sddl[512];
+	if (webcam_sid) {
+		int ret = swprintf_s(sddl, _countof(sddl),
+				     L"D:(A;;GA;;;CO)(A;;GA;;;SY)(A;;GRGX;;;WD)"
+				     L"(A;;GRGX;;;S-1-15-2-1)(A;;GRGX;;;%s)",
+				     webcam_sid);
+		LocalFree(webcam_sid);
+		if (ret < 0)
+			wcscpy_s(sddl, _countof(sddl),
+				 L"D:(A;;GA;;;CO)(A;;GA;;;SY)(A;;GRGX;;;WD)"
+				 L"(A;;GRGX;;;S-1-15-2-1)");
+	} else {
+		wcscpy_s(sddl, _countof(sddl),
+			 L"D:(A;;GA;;;CO)(A;;GA;;;SY)(A;;GRGX;;;WD)"
+			 L"(A;;GRGX;;;S-1-15-2-1)");
+	}
+
+	PSECURITY_DESCRIPTOR psd = NULL;
+	SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, FALSE};
+	if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &psd, NULL)) {
+		sa.lpSecurityDescriptor = psd;
+	}
+
+	vq.handle = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, size, VIDEO_NAME);
+	if (psd)
+		LocalFree(psd);
 	if (!vq.handle) {
 		return NULL;
 	}
